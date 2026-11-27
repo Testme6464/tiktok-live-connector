@@ -3,12 +3,16 @@
 // for a room via tiktok-live-connector + Euler Stream signing,
 // and forwards them as JSON over WebSocket to browser pages (e.g. the Mahabote Live Screen).
 //
+// The host usually opens the page BEFORE going live, so when the room is not
+// live yet the server keeps waiting and retries automatically until the
+// broadcast starts (status 'waiting'), instead of failing.
+//
 // Usage:
 //   EULER_API_KEY=<key> PORT=3000 node server.js
 // Browser client:
 //   wss://<host>/ws?room=@username
 // Server -> client messages (JSON):
-//   {type:'status', state:'connecting'|'connected'|'disconnected'|'error', room, message?}
+//   {type:'status', state:'connecting'|'waiting'|'connected'|'disconnected'|'error'|'ended', room, message?}
 //   {type:'chat', user, nickname, comment}
 //   {type:'gift', user, nickname, giftName, giftId, repeatCount, repeatEnd, diamonds}
 //   {type:'like', user, nickname, likeCount, totalLikeCount}
@@ -21,13 +25,15 @@ const { TikTokLiveConnection, WebcastEvent } = require('tiktok-live-connector');
 
 const PORT = process.env.PORT || 3000;
 const EULER_API_KEY = process.env.EULER_API_KEY || '';
+const RETRY_OFFLINE_MS = 20000; // room not live yet -> check again soon
+const RETRY_ERROR_MS = 60000;   // other errors -> slower retry
 
 if (!EULER_API_KEY) {
   console.error('EULER_API_KEY env var is required');
   process.exit(1);
 }
 
-const rooms = new Map(); // roomKey -> { conn, clients:Set<WebSocket>, state }
+const rooms = new Map(); // roomKey -> { conn, clients:Set, state, retryTimer, stopped }
 
 function broadcast(room, obj) {
   const msg = JSON.stringify(obj);
@@ -43,8 +49,16 @@ function userFields(d) {
   };
 }
 
-async function startRoom(roomKey, uniqueId) {
-  const room = rooms.get(roomKey);
+function scheduleRetry(room, uniqueId, delay) {
+  if (room.stopped || room.clients.size === 0) return;
+  clearTimeout(room.retryTimer);
+  room.retryTimer = setTimeout(() => attemptConnect(room, uniqueId), delay);
+}
+
+async function attemptConnect(room, uniqueId) {
+  if (room.stopped || room.clients.size === 0) return;
+  if (room.conn) { try { room.conn.disconnect(); } catch (e) { /* ignore */ } room.conn = null; }
+
   const conn = new TikTokLiveConnection(uniqueId, {
     signApiKey: EULER_API_KEY,
     enableExtendedGiftInfo: true,
@@ -69,13 +83,15 @@ async function startRoom(roomKey, uniqueId) {
   conn.on(WebcastEvent.Member, (d) => broadcast(room, { type: 'join', ...userFields(d) }));
   conn.on(WebcastEvent.RoomUser, (d) => broadcast(room, { type: 'viewers', viewerCount: d.viewerCount || 0 }));
   conn.on(WebcastEvent.StreamEnd, () => {
-    room.state = 'ended';
+    room.state = 'waiting';
     broadcast(room, { type: 'status', state: 'ended', room: uniqueId });
+    scheduleRetry(room, uniqueId, RETRY_OFFLINE_MS);
   });
   conn.on(WebcastEvent.Disconnected, () => {
-    if (room.state !== 'ended') {
-      room.state = 'disconnected';
+    if (room.state === 'connected') {
+      room.state = 'waiting';
       broadcast(room, { type: 'status', state: 'disconnected', room: uniqueId });
+      scheduleRetry(room, uniqueId, RETRY_OFFLINE_MS);
     }
   });
   conn.on(WebcastEvent.Error, (err) => {
@@ -88,9 +104,19 @@ async function startRoom(roomKey, uniqueId) {
     broadcast(room, { type: 'status', state: 'connected', room: uniqueId, roomId: state && state.roomId });
     console.log(`[${uniqueId}] connected, roomId=${state && state.roomId}`);
   } catch (err) {
-    room.state = 'error';
-    broadcast(room, { type: 'status', state: 'error', room: uniqueId, message: String(err && err.message || err) });
-    console.error(`[${uniqueId}] connect failed:`, err && err.message || err);
+    const msg = String(err && err.message || err);
+    const offline = /isn't online|not online|UserOffline/i.test(msg) || (err && err.name === 'UserOfflineError');
+    if (offline) {
+      room.state = 'waiting';
+      broadcast(room, { type: 'status', state: 'waiting', room: uniqueId, message: 'Live has not started yet' });
+      console.log(`[${uniqueId}] not live yet, will retry`);
+      scheduleRetry(room, uniqueId, RETRY_OFFLINE_MS);
+    } else {
+      room.state = 'error';
+      broadcast(room, { type: 'status', state: 'error', room: uniqueId, message: msg });
+      console.error(`[${uniqueId}] connect failed:`, msg);
+      scheduleRetry(room, uniqueId, RETRY_ERROR_MS);
+    }
   }
 }
 
@@ -120,10 +146,10 @@ wss.on('connection', (ws, req) => {
 
   let room = rooms.get(roomKey);
   if (!room) {
-    room = { conn: null, clients: new Set(), state: 'idle' };
+    room = { conn: null, clients: new Set(), state: 'idle', retryTimer: null, stopped: false };
     rooms.set(roomKey, room);
     room.clients.add(ws);
-    startRoom(roomKey, uniqueId);
+    attemptConnect(room, uniqueId);
   } else {
     room.clients.add(ws);
     ws.send(JSON.stringify({ type: 'status', state: room.state, room: uniqueId }));
@@ -132,6 +158,8 @@ wss.on('connection', (ws, req) => {
   ws.on('close', () => {
     room.clients.delete(ws);
     if (room.clients.size === 0) {
+      room.stopped = true;
+      clearTimeout(room.retryTimer);
       if (room.conn) { try { room.conn.disconnect(); } catch (e) { /* ignore */ } }
       rooms.delete(roomKey);
       console.log(`[${uniqueId}] room closed (no clients)`);
