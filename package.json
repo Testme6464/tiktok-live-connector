@@ -1,16 +1,14 @@
 {
   "name": "tiktok-live-connector",
-  "version": "1.0.0",
-  "description": "",
-  "main": "index.js",
+  "version": "2.0.0",
+  "private": true,
+  "description": "Bridges TikTok LIVE events (via Euler Stream cloud WebSocket) to the Mahabote Live Screen over WebSocket",
+  "main": "server.js",
   "scripts": {
     "start": "node server.js"
   },
-  "keywords": [],
-  "author": "",
-  "license": "ISC",
   "dependencies": {
-    "tiktok-live-connector": "^2.5.0",
+    "https-proxy-agent": "^9.1.0",
     "ws": "^8.23.0"
   },
   "engines": {

@@ -1,17 +1,21 @@
-// TikTok Live connector server
-// Reads TikTok LIVE events (chat, gift, like, follow, share, join, viewer count)
-// for a room via tiktok-live-connector + Euler Stream signing,
-// and forwards them as JSON over WebSocket to browser pages (e.g. the Mahabote Live Screen).
+// TikTok Live connector server (v2 — Euler Stream cloud WebSocket)
 //
-// The host usually opens the page BEFORE going live, so when the room is not
-// live yet the server keeps waiting and retries automatically until the
-// broadcast starts (status 'waiting'), instead of failing.
-//
-// Usage:
-//   EULER_API_KEY=<key> PORT=3000 node server.js
-// Browser client:
+// The Mahabote Live Screen (browser page) connects to this server:
 //   wss://<host>/ws?room=@username
-// Server -> client messages (JSON):
+// For each room this server opens ONE connection to Euler Stream's cloud
+// WebSocket (wss://ws.eulerstream.com?uniqueId=@username&apiKey=KEY), which
+// delivers the room's TikTok LIVE events as JSON. Events are re-mapped to the
+// page's simple protocol and forwarded to every connected page client.
+//
+// Why not sign requests ourselves? TikTok's signing route on Euler now
+// requires a paid Business plan; the cloud WebSocket is included in the free
+// Community plan (25 websockets), so this server uses that instead.
+//
+// If the room is not live yet, Euler closes with code 4404 — the server then
+// reports 'waiting' to the page and retries automatically until the live
+// starts, so the host may connect the page before or after going live.
+//
+// Server -> page messages (JSON):
 //   {type:'status', state:'connecting'|'waiting'|'connected'|'disconnected'|'error'|'ended', room, message?}
 //   {type:'chat', user, nickname, comment}
 //   {type:'gift', user, nickname, giftName, giftId, repeatCount, repeatEnd, diamonds}
@@ -20,20 +24,33 @@
 //   {type:'viewers', viewerCount}
 
 const http = require('http');
+const WebSocket = require('ws');
 const { WebSocketServer } = require('ws');
-const { TikTokLiveConnection, WebcastEvent } = require('tiktok-live-connector');
+
+// Some environments (corporate/sandbox networks) require an HTTP proxy for
+// outbound TLS. Node's ws does not use proxy env vars by itself, so honour
+// HTTPS_PROXY when present. On Render no proxy is set and this is a no-op.
+let proxyAgent = null;
+const PROXY_URL = process.env.HTTPS_PROXY || process.env.https_proxy || '';
+if (PROXY_URL) {
+  try {
+    const { HttpsProxyAgent } = require('https-proxy-agent');
+    proxyAgent = new HttpsProxyAgent(PROXY_URL);
+  } catch (e) { /* https-proxy-agent not installed — connect directly */ }
+}
 
 const PORT = process.env.PORT || 3000;
 const EULER_API_KEY = process.env.EULER_API_KEY || '';
-const RETRY_OFFLINE_MS = 20000; // room not live yet -> check again soon
-const RETRY_ERROR_MS = 60000;   // other errors -> slower retry
+const RETRY_WAITING_MS = 45000; // room not live yet
+const RETRY_DROP_MS = 20000;    // connection dropped mid-session
+const RETRY_ERROR_MS = 120000;  // auth/other errors
 
 if (!EULER_API_KEY) {
   console.error('EULER_API_KEY env var is required');
   process.exit(1);
 }
 
-const rooms = new Map(); // roomKey -> { conn, clients:Set, state, retryTimer, stopped }
+const rooms = new Map(); // roomKey -> { eulerWs, clients:Set, state, retryTimer, stopped }
 
 function broadcast(room, obj) {
   const msg = JSON.stringify(obj);
@@ -42,11 +59,9 @@ function broadcast(room, obj) {
   }
 }
 
-function userFields(d) {
-  return {
-    user: d.user && (d.user.uniqueId || d.user.username) || d.uniqueId || '',
-    nickname: d.user && d.user.nickname || d.nickname || '',
-  };
+function setState(room, uniqueId, state, message) {
+  room.state = state;
+  broadcast(room, { type: 'status', state, room: uniqueId, ...(message ? { message } : {}) });
 }
 
 function scheduleRetry(room, uniqueId, delay) {
@@ -55,69 +70,105 @@ function scheduleRetry(room, uniqueId, delay) {
   room.retryTimer = setTimeout(() => attemptConnect(room, uniqueId), delay);
 }
 
-async function attemptConnect(room, uniqueId) {
-  if (room.stopped || room.clients.size === 0) return;
-  if (room.conn) { try { room.conn.disconnect(); } catch (e) { /* ignore */ } room.conn = null; }
+function userFields(d) {
+  const u = (d && (d.user || d.fromUser)) || {};
+  return {
+    user: u.uniqueId || u.displayId || '',
+    nickname: u.nickname || '',
+  };
+}
 
-  const conn = new TikTokLiveConnection(uniqueId, {
-    signApiKey: EULER_API_KEY,
-    enableExtendedGiftInfo: true,
-  });
-  room.conn = conn;
-  room.state = 'connecting';
-  broadcast(room, { type: 'status', state: 'connecting', room: uniqueId });
-
-  conn.on(WebcastEvent.Chat, (d) => broadcast(room, { type: 'chat', ...userFields(d), comment: d.comment || '' }));
-  conn.on(WebcastEvent.Gift, (d) => broadcast(room, {
-    type: 'gift',
-    ...userFields(d),
-    giftName: (d.extendedGiftInfo && d.extendedGiftInfo.name) || d.giftName || '',
-    giftId: d.giftId || 0,
-    repeatCount: d.repeatCount || 1,
-    repeatEnd: !!d.repeatEnd,
-    diamonds: (d.extendedGiftInfo && d.extendedGiftInfo.diamond_count) || d.diamondCount || 0,
-  }));
-  conn.on(WebcastEvent.Like, (d) => broadcast(room, { type: 'like', ...userFields(d), likeCount: d.likeCount || 0, totalLikeCount: d.totalLikeCount || 0 }));
-  conn.on(WebcastEvent.Follow, (d) => broadcast(room, { type: 'follow', ...userFields(d) }));
-  conn.on(WebcastEvent.Share, (d) => broadcast(room, { type: 'share', ...userFields(d) }));
-  conn.on(WebcastEvent.Member, (d) => broadcast(room, { type: 'join', ...userFields(d) }));
-  conn.on(WebcastEvent.RoomUser, (d) => broadcast(room, { type: 'viewers', viewerCount: d.viewerCount || 0 }));
-  conn.on(WebcastEvent.StreamEnd, () => {
-    room.state = 'waiting';
-    broadcast(room, { type: 'status', state: 'ended', room: uniqueId });
-    scheduleRetry(room, uniqueId, RETRY_OFFLINE_MS);
-  });
-  conn.on(WebcastEvent.Disconnected, () => {
-    if (room.state === 'connected') {
-      room.state = 'waiting';
-      broadcast(room, { type: 'status', state: 'disconnected', room: uniqueId });
-      scheduleRetry(room, uniqueId, RETRY_OFFLINE_MS);
+function forwardEvent(room, ev) {
+  if (!ev || typeof ev.type !== 'string') return;
+  const d = ev.data || {};
+  switch (ev.type) {
+    case 'WebcastChatMessage':
+      broadcast(room, { type: 'chat', ...userFields(d), comment: d.comment ?? d.content ?? '' });
+      break;
+    case 'WebcastGiftMessage':
+      broadcast(room, {
+        type: 'gift',
+        ...userFields(d),
+        giftName: (d.gift && d.gift.name) || (d.extendedGiftInfo && d.extendedGiftInfo.name) || '',
+        giftId: d.giftId || (d.gift && d.gift.id) || 0,
+        repeatCount: d.repeatCount ?? 1,
+        repeatEnd: !!d.repeatEnd,
+        diamonds: (d.gift && d.gift.diamondCount) ?? (d.extendedGiftInfo && d.extendedGiftInfo.diamond_count) ?? 0,
+      });
+      break;
+    case 'WebcastLikeMessage':
+      broadcast(room, { type: 'like', ...userFields(d), likeCount: d.likeCount ?? 0, totalLikeCount: d.totalLikeCount ?? 0 });
+      break;
+    case 'WebcastSocialMessage':
+      if (d.action === 1) broadcast(room, { type: 'follow', ...userFields(d) });
+      else if (d.action === 3) broadcast(room, { type: 'share', ...userFields(d) });
+      break;
+    case 'WebcastMemberMessage':
+      broadcast(room, { type: 'join', ...userFields(d) });
+      break;
+    case 'WebcastRoomUserSeqMessage': {
+      const v = d.viewerCount ?? d.totalUserCount;
+      if (typeof v === 'number') broadcast(room, { type: 'viewers', viewerCount: v });
+      break;
     }
-  });
-  conn.on(WebcastEvent.Error, (err) => {
-    console.error(`[${uniqueId}] connector error:`, err && err.message || err);
-  });
-
-  try {
-    const state = await conn.connect();
-    room.state = 'connected';
-    broadcast(room, { type: 'status', state: 'connected', room: uniqueId, roomId: state && state.roomId });
-    console.log(`[${uniqueId}] connected, roomId=${state && state.roomId}`);
-  } catch (err) {
-    const msg = String(err && err.message || err);
-    const offline = /isn't online|not online|UserOffline/i.test(msg) || (err && err.name === 'UserOfflineError');
-    if (offline) {
-      room.state = 'waiting';
-      broadcast(room, { type: 'status', state: 'waiting', room: uniqueId, message: 'Live has not started yet' });
-      console.log(`[${uniqueId}] not live yet, will retry`);
-      scheduleRetry(room, uniqueId, RETRY_OFFLINE_MS);
-    } else {
-      room.state = 'error';
-      broadcast(room, { type: 'status', state: 'error', room: uniqueId, message: msg });
-      console.error(`[${uniqueId}] connect failed:`, msg);
-      scheduleRetry(room, uniqueId, RETRY_ERROR_MS);
-    }
+    default:
+      break; // ignore everything else (workerInfo, roomInfo, etc.)
   }
+}
+
+function attemptConnect(room, uniqueId) {
+  if (room.stopped || room.clients.size === 0) return;
+  if (room.eulerWs) { try { room.eulerWs.close(); } catch (e) { /* ignore */ } room.eulerWs = null; }
+
+  setState(room, uniqueId, 'connecting');
+  const url = `wss://ws.eulerstream.com?uniqueId=${encodeURIComponent(uniqueId)}&apiKey=${encodeURIComponent(EULER_API_KEY)}`;
+  const ews = proxyAgent ? new WebSocket(url, { agent: proxyAgent }) : new WebSocket(url);
+  room.eulerWs = ews;
+  let opened = false;
+
+  ews.on('open', () => { opened = true; });
+
+  ews.on('message', (raw) => {
+    let frame;
+    try { frame = JSON.parse(raw.toString()); } catch (e) { return; }
+    const events = Array.isArray(frame.messages) ? frame.messages : [frame];
+    for (const ev of events) {
+      if (ev && ev.type === 'room.status' && ev.data) {
+        const st = ev.data.state;
+        if (st === 'connected') setState(room, uniqueId, 'connected');
+        else if (st === 'offline') setState(room, uniqueId, 'waiting');
+        else if (st === 'ended') { setState(room, uniqueId, 'ended'); scheduleRetry(room, uniqueId, RETRY_WAITING_MS); }
+        else if (st === 'error') setState(room, uniqueId, 'error', ev.data.message || '');
+        continue;
+      }
+      forwardEvent(room, ev);
+    }
+  });
+
+  ews.on('error', (err) => {
+    console.error(`[${uniqueId}] euler ws error:`, err && err.message || err);
+  });
+
+  ews.on('close', (code, reasonBuf) => {
+    const reason = (reasonBuf && reasonBuf.toString()) || '';
+    if (room.eulerWs === ews) room.eulerWs = null;
+    if (room.stopped || room.clients.size === 0) return;
+    if (code === 4404 || /not currently live/i.test(reason)) {
+      // Room is not live (yet) — wait and retry.
+      setState(room, uniqueId, 'waiting');
+      console.log(`[${uniqueId}] not live yet (close ${code}), will retry`);
+      scheduleRetry(room, uniqueId, RETRY_WAITING_MS);
+    } else if (code === 4401 || code === 4403) {
+      setState(room, uniqueId, 'error', `Euler auth error (${code})`);
+      scheduleRetry(room, uniqueId, RETRY_ERROR_MS);
+    } else if (opened) {
+      setState(room, uniqueId, 'disconnected');
+      scheduleRetry(room, uniqueId, RETRY_DROP_MS);
+    } else {
+      setState(room, uniqueId, 'error', `Euler connection closed (${code}) ${reason}`.trim());
+      scheduleRetry(room, uniqueId, 30000);
+    }
+  });
 }
 
 const server = http.createServer((req, res) => {
@@ -146,7 +197,7 @@ wss.on('connection', (ws, req) => {
 
   let room = rooms.get(roomKey);
   if (!room) {
-    room = { conn: null, clients: new Set(), state: 'idle', retryTimer: null, stopped: false };
+    room = { eulerWs: null, clients: new Set(), state: 'idle', retryTimer: null, stopped: false };
     rooms.set(roomKey, room);
     room.clients.add(ws);
     attemptConnect(room, uniqueId);
@@ -160,7 +211,7 @@ wss.on('connection', (ws, req) => {
     if (room.clients.size === 0) {
       room.stopped = true;
       clearTimeout(room.retryTimer);
-      if (room.conn) { try { room.conn.disconnect(); } catch (e) { /* ignore */ } }
+      if (room.eulerWs) { try { room.eulerWs.close(); } catch (e) { /* ignore */ } }
       rooms.delete(roomKey);
       console.log(`[${uniqueId}] room closed (no clients)`);
     }
