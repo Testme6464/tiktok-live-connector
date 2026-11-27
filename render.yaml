@@ -1,0 +1,10 @@
+services:
+  - type: web
+    name: tiktok-live-connector
+    runtime: node
+    plan: free
+    buildCommand: npm install
+    startCommand: npm start
+    envVars:
+      - key: EULER_API_KEY
+        sync: false
