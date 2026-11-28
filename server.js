@@ -70,11 +70,21 @@ function scheduleRetry(room, uniqueId, delay) {
   room.retryTimer = setTimeout(() => attemptConnect(room, uniqueId), delay);
 }
 
+function avatarUrl(u) {
+  const pp = u.profilePicture || u.profile_picture || null;
+  if (pp && Array.isArray(pp.urls) && pp.urls.length) return pp.urls[0];
+  if (typeof u.profilePictureUrl === 'string' && u.profilePictureUrl) return u.profilePictureUrl;
+  const at = u.avatarThumb || u.avatarMedium || u.avatar_thumb || null;
+  if (at && Array.isArray(at.urls) && at.urls.length) return at.urls[0];
+  return '';
+}
+
 function userFields(d) {
   const u = (d && (d.user || d.fromUser)) || {};
   return {
     user: u.uniqueId || u.displayId || '',
     nickname: u.nickname || '',
+    avatar: avatarUrl(u),
   };
 }
 
