@@ -79,12 +79,32 @@ function avatarUrl(u) {
   return '';
 }
 
+function followFields(u, d) {
+  // Follower status, read defensively from wherever TikTok/Euler puts it.
+  // isFollower: true = follows the host, false = does not, null = unknown
+  // (the event carried no follow info at all).
+  const fi = u.followInfo || u.follow_info || {};
+  const role = (typeof u.followRole === 'number') ? u.followRole
+    : (typeof d.followRole === 'number') ? d.followRole : null;
+  const status = (typeof fi.followStatus === 'number') ? fi.followStatus
+    : (typeof fi.follow_status === 'number') ? fi.follow_status
+    : (typeof u.followStatus === 'number') ? u.followStatus : null;
+  const flag = (typeof u.isFollower === 'boolean') ? u.isFollower
+    : (typeof d.isFollower === 'boolean') ? d.isFollower : null;
+  const known = role !== null || status !== null || flag !== null;
+  const isFollower = known
+    ? ((role !== null && role > 0) || (status !== null && status > 0) || flag === true)
+    : null;
+  return { isFollower, followRole: role, followStatus: status };
+}
+
 function userFields(d) {
   const u = (d && (d.user || d.fromUser)) || {};
   return {
     user: u.uniqueId || u.displayId || '',
     nickname: u.nickname || '',
     avatar: avatarUrl(u),
+    ...followFields(u, d || {}),
   };
 }
 
